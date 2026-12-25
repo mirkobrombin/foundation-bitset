@@ -1,0 +1,234 @@
+package bitset
+
+import vec
+
+enum merge {
+    Union
+    Intersect
+    Subtract
+}
+
+// A compressed set of 32-bit numbers, a Roaring bitmap. Numbers that lie
+// close together take one bit each, the others sixteen.
+struct Bitmap {
+    // Holds the upper halves in rising order, one for each container.
+    keys vec.Words
+    parts vec.Vec<container>
+
+    fn holds(self, at usize, key u64) bool {
+        at < self.keys.Len() && self.keys.At(at) == key
+    }
+
+    // Puts a number in the set, and tells whether it is new there.
+    fn Add(&self, value u32) bool {
+        const wide = u64.From(value)
+        const key = wide >> 16
+        const at = search(self.keys, key)
+        if !self.holds(at, key) {
+            self.insert(at, key, newContainer())
+        }
+        var added = false
+        discard self.parts.Edit(
+            at,
+            fn(&part container) void capture(wide, &added) {
+                added = part.add(wide & 65535)
+            }
+        )
+        added
+    }
+
+    fn insert(&self, at usize, key u64, $part container) void {
+        self.keys.Push(key)
+        var index = self.keys.Len() - 1
+        while index > at {
+            const before = self.keys.At(index - 1)
+            self.keys.Set(index, before)
+            index -= 1
+        }
+        self.keys.Set(at, key)
+        self.parts.Insert(at, $part)
+    }
+
+    fn discardAt(&self, at usize) void {
+        var index = at
+        while index + 1 < self.keys.Len() {
+            const after = self.keys.At(index + 1)
+            self.keys.Set(index, after)
+            index += 1
+        }
+        discard self.keys.Pop()
+        discard self.parts.Remove(at)
+    }
+
+    // Takes a number out, and tells whether it was there.
+    fn Remove(&self, value u32) bool {
+        const wide = u64.From(value)
+        const key = wide >> 16
+        const at = search(self.keys, key)
+        if !self.holds(at, key) return false
+        var removed = false
+        var left usize = 0
+        discard self.parts.Edit(
+            at,
+            fn(&part container) void capture(wide, &removed, &left) {
+                removed = part.remove(wide & 65535)
+                left = part.count
+            }
+        )
+        if left == 0 {
+            self.discardAt(at)
+        }
+        removed
+    }
+
+    // Reports whether a number is in the set.
+    fn Has(self, value u32) bool {
+        const wide = u64.From(value)
+        const key = wide >> 16
+        const at = search(self.keys, key)
+        if !self.holds(at, key) return false
+        var found = false
+        discard self.parts.Visit(
+            at,
+            fn(part container) void capture(wide, &found) {
+                found = part.has(wide & 65535)
+            }
+        )
+        found
+    }
+
+    // Counts the numbers in the set.
+    fn Len(self) usize {
+        var count usize = 0
+        self.parts.Each(fn(at usize, part container) void capture(&count) {
+            count += part.count
+        })
+        count
+    }
+
+    // Reports whether the set has no numbers.
+    fn IsEmpty(self) bool {
+        self.keys.IsEmpty()
+    }
+
+    // Shows every number in the set, the smallest first.
+    fn Each(self, visit fn(u32) void) void {
+        const keys = self.keys.Copy()
+        self.parts.Each(
+            fn(at usize, part container) void capture(keys, visit) {
+                const base = keys.At(at) << 16
+                const lows = part.list()
+                var index usize = 0
+                while index < lows.Len() {
+                    const value = u32.From(base | lows.At(index)) else {
+                        return
+                    }
+                    visit(value)
+                    index += 1
+                }
+            }
+        )
+    }
+
+    // Returns the numbers that are in either set.
+    fn Union(self, other Bitmap) Bitmap {
+        merged(self, other, .Union)
+    }
+
+    // Returns the numbers that are in both sets.
+    fn Intersect(self, other Bitmap) Bitmap {
+        merged(self, other, .Intersect)
+    }
+
+    // Returns the numbers that are in this set and not in the other.
+    fn Subtract(self, other Bitmap) Bitmap {
+        merged(self, other, .Subtract)
+    }
+
+    fn take(self, at usize) container {
+        const found = self.parts.At(at, copyContainer) else {
+            return newContainer()
+        }
+        found
+    }
+
+    fn append(&self, key u64, $part container) void {
+        if part.count == 0 return
+        self.keys.Push(key)
+        self.parts.Push($part)
+    }
+
+    // Returns a copy of the set.
+    fn Copy(self) Bitmap {
+        var out = NewBitmap()
+        var at usize = 0
+        while at < self.keys.Len() {
+            out.append(self.keys.At(at), self.take(at))
+            at += 1
+        }
+        out
+    }
+}
+
+fn copyContainer(part container) container {
+    part.copy()
+}
+
+fn combined(left container, right container, how merge) container {
+    var bits = left.bits()
+    const other = right.bits()
+    var index usize = 0
+    while index < 1024 {
+        const mine = bits.At(index)
+        const theirs = other.At(index)
+        const word = match how {
+            Union: mine | theirs
+            Intersect: mine & theirs
+            Subtract: mine & ~theirs
+        }
+        bits.Set(index, word)
+        index += 1
+    }
+    containerOf($bits)
+}
+
+fn merged(left Bitmap, right Bitmap, how merge) Bitmap {
+    var out = NewBitmap()
+    var first usize = 0
+    var second usize = 0
+    while first < left.keys.Len() || second < right.keys.Len() {
+        // No key reaches 65536, so it stands for the end of either side.
+        var mine u64 = 65536
+        var theirs u64 = 65536
+        if first < left.keys.Len() {
+            mine = left.keys.At(first)
+        }
+        if second < right.keys.Len() {
+            theirs = right.keys.At(second)
+        }
+        if mine == theirs {
+            const part = combined(left.take(first), right.take(second), how)
+            out.append(mine, $part)
+            first += 1
+            second += 1
+            continue
+        }
+        if mine < theirs {
+            if how != .Intersect {
+                out.append(mine, left.take(first))
+            }
+            first += 1
+            continue
+        }
+        if how == .Union {
+            out.append(theirs, right.take(second))
+        }
+        second += 1
+    }
+    out
+}
+
+// Makes an empty bitmap.
+fn NewBitmap() Bitmap {
+    Bitmap { keys = vec.NewWords() parts = vec.New<container>() }
+}

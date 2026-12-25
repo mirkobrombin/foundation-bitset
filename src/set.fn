@@ -1,0 +1,139 @@
+package bitset
+
+import vec
+
+// A set of small numbers, one bit for each number up to the largest.
+struct Set {
+    words vec.Words
+
+    fn wordAt(self, index usize) u64 {
+        if index >= self.words.Len() return 0
+        self.words.At(index)
+    }
+
+    // Puts a number in the set.
+    fn Add(&self, value usize) void {
+        const index = value >> 6
+        if index >= self.words.Len() {
+            self.words.Resize(index + 1, 0)
+        }
+        const bit u64 = 1 << u64.From(value & 63)
+        const word = self.words.At(index) | bit
+        self.words.Set(index, word)
+    }
+
+    // Takes a number out of the set.
+    fn Remove(&self, value usize) void {
+        const index = value >> 6
+        if index >= self.words.Len() return
+        const bit u64 = 1 << u64.From(value & 63)
+        const word = self.words.At(index) & ~bit
+        self.words.Set(index, word)
+    }
+
+    // Reports whether a number is in the set.
+    fn Has(self, value usize) bool {
+        ((self.wordAt(value >> 6) >> u64.From(value & 63)) & 1) == 1
+    }
+
+    // Counts the numbers in the set.
+    fn Len(self) usize {
+        var count u64 = 0
+        var index usize = 0
+        while index < self.words.Len() {
+            count += countOnes(self.words.At(index))
+            index += 1
+        }
+        usize.From(count)
+    }
+
+    // Reports whether the set has no numbers.
+    fn IsEmpty(self) bool {
+        match self.Next(0) {
+            Some(value): false
+            None: true
+        }
+    }
+
+    // Returns the first number in the set at or after a number.
+    fn Next(self, from usize) Option<usize> {
+        var index = from >> 6
+        if index >= self.words.Len() return .None
+        const skipped = u64.From(from & 63)
+        var word = (self.words.At(index) >> skipped) << skipped
+        while word == 0 {
+            index += 1
+            if index >= self.words.Len() return .None
+            word = self.words.At(index)
+        }
+        .Some(index * 64 + usize.From(lowestOne(word)))
+    }
+
+    // Shows every number in the set, the smallest first.
+    fn Each(self, visit fn(usize) void) void {
+        var from usize = 0
+        while true {
+            const value = self.Next(from) else {
+                return
+            }
+            visit(value)
+            from = value + 1
+        }
+    }
+
+    // Adds the numbers of another set.
+    fn Union(&self, other Set) void {
+        const size = larger(self.words.Len(), other.words.Len())
+        self.words.Resize(size, 0)
+        var index usize = 0
+        while index < size {
+            const word = self.words.At(index) | other.wordAt(index)
+            self.words.Set(index, word)
+            index += 1
+        }
+    }
+
+    // Keeps only the numbers that another set has too.
+    fn Intersect(&self, other Set) void {
+        const size = smaller(self.words.Len(), other.words.Len())
+        self.words.Resize(size, 0)
+        var index usize = 0
+        while index < size {
+            const word = self.words.At(index) & other.wordAt(index)
+            self.words.Set(index, word)
+            index += 1
+        }
+    }
+
+    // Takes out the numbers of another set.
+    fn Subtract(&self, other Set) void {
+        const size = self.words.Len()
+        var index usize = 0
+        while index < size {
+            const word = self.words.At(index) & ~other.wordAt(index)
+            self.words.Set(index, word)
+            index += 1
+        }
+    }
+
+    // Reports whether two sets have the same numbers.
+    fn Equal(self, other Set) bool {
+        const size = larger(self.words.Len(), other.words.Len())
+        var index usize = 0
+        while index < size {
+            if self.wordAt(index) != other.wordAt(index) return false
+            index += 1
+        }
+        true
+    }
+
+    // Returns a copy of the set.
+    fn Copy(self) Set {
+        Set { words = self.words.Copy() }
+    }
+}
+
+// Makes an empty set.
+fn NewSet() Set {
+    Set { words = vec.NewWords() }
+}

@@ -1,0 +1,232 @@
+package bitset
+
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import vec
+
+fn setOf(values [i32]) Set {
+    var set = NewSet()
+    for value in values {
+        const number = usize.From(value) else {
+            panic("negative")
+        }
+        set.Add(number)
+    }
+    set
+}
+
+fn shown(set Set) String {
+    var out = ""
+    set.Each(fn(value usize) void capture(&out) {
+        out += format.Usize(value) + " "
+    })
+    out
+}
+
+test "words count their ones and find the lowest" {
+    expect(countOnes(0) == 0 && countOnes(18446744073709551615) == 64)
+    expect(countOnes(0x8000000000000001) == 2 && lowestOne(0) == 64)
+    var bit u64 = 0
+    while bit < 64 {
+        expect(lowestOne(1 << bit) == bit && countOnes(1 << bit) == 1)
+        bit += 1
+    }
+}
+
+test "a set adds, removes and walks its numbers" {
+    var set = setOf([5, 0, 63, 64, 200, 5])
+    expect(shown(set) == "0 5 63 64 200 " && set.Len() == 5)
+    set.Remove(63)
+    set.Remove(9999)
+    expect(!set.Has(63) && set.Has(64) && !set.Has(100000))
+    match set.Next(65) {
+        Some(value): expect(value == 200)
+        None: fail(0)
+    }
+    match set.Next(201) {
+        Some(value): fail(value)
+        None: pass()
+    }
+    expect(!set.IsEmpty() && NewSet().IsEmpty())
+}
+
+test "sets combine whatever their sizes" {
+    const left = setOf([1, 2, 300])
+    const right = setOf([2, 3])
+    var out = left.Copy()
+    out.Union(right)
+    expect(shown(out) == "1 2 3 300 ")
+    out = right.Copy()
+    out.Union(left)
+    expect(shown(out) == "1 2 3 300 ")
+    out.Intersect(right)
+    expect(shown(out) == "2 3 " && out.Equal(right))
+    out = left.Copy()
+    out.Subtract(right)
+    expect(shown(out) == "1 300 " && !out.Equal(left))
+}
+
+fn nibble(code u64) u64 {
+    if code >= 97 return code - 87
+    code - 48
+}
+
+fn byteAt(value String, at u64) u64 {
+    const code = text.ByteAt(value, at) else {
+        return 0
+    }
+    code
+}
+
+fn fromHex(value String) own bytes.Bytes {
+    const size = text.ByteLen(value)
+    const made = bytes.NewBuilder(size + 1) else {
+        panic("out of memory")
+    }
+    var builder = made
+    var at u64 = 0
+    while at < size {
+        const high = nibble(byteAt(value, at)) * 16
+        builder.WriteByte(high + nibble(byteAt(value, at + 1))) else {
+            panic("out of memory")
+        }
+        at += 2
+    }
+    const data = builder.Finish() else {
+        panic("out of memory")
+    }
+    data
+}
+
+struct vector {
+    count String
+    sum String
+    data own bytes.Bytes
+}
+
+fn vectorOf(name String) vector {
+    const content = fs.ReadTextSync("testdata/roaring.txt", 1048576) else {
+        panic("cannot read the vectors")
+    }
+    const all = "\n" + content
+    const found = text.Find(all, "\n" + name + " ") else {
+        panic("no vector " + name)
+    }
+    var words = vec.New<String>()
+    var start = found + 1
+    var at = start
+    while words.Len() < 4 {
+        const code = byteAt(all, at)
+        if code == 32 || code == 10 {
+            const word = text.Slice(all, start, at) else {
+                panic("vector")
+            }
+            words.Push($word)
+            start = at + 1
+        }
+        at += 1
+    }
+    const count = words.At(1, text.Copy) else {
+        panic("vector")
+    }
+    const sum = words.At(2, text.Copy) else {
+        panic("vector")
+    }
+    const data = words.At(3, text.Copy) else {
+        panic("vector")
+    }
+    vector { count = count sum = sum data = fromHex(data) }
+}
+
+fn read(data bytes.Bytes) Bitmap {
+    const set = Decode(data) else reason {
+        panic(reason)
+    }
+    set
+}
+
+fn agrees(set Bitmap, want vector) bool {
+    var sum u64 = 0
+    set.Each(fn(value u32) void capture(&sum) {
+        sum += u64.From(value)
+    })
+    format.Usize(set.Len()) == want.count && format.U64(sum) == want.sum
+}
+
+fn sameBytes(left bytes.Bytes, right bytes.Bytes) bool {
+    bytes.ConstantTimeEqual(left, right)
+}
+
+test "bitmaps of the Go library read and write to the same bytes" {
+    const names = [
+        "empty", "few", "left", "right", "union", "intersect", "subtract"
+    ]
+    for name in names {
+        const want = vectorOf(name)
+        const set = read(want.data)
+        expect(agrees(set, want))
+        if !sameBytes(Encode(set), want.data) {
+            panic("bytes of " + name)
+        }
+    }
+}
+
+test "runs are read" {
+    const names = ["runs", "many"]
+    for name in names {
+        const want = vectorOf(name)
+        const set = read(want.data)
+        expect(agrees(set, want))
+        expect(agrees(read(Encode(set)), want))
+    }
+}
+
+test "bitmaps combine as the Go library combines them" {
+    const left = read(vectorOf("left").data)
+    const right = read(vectorOf("right").data)
+    expect(sameBytes(Encode(left.Union(right)), vectorOf("union").data))
+    const both = Encode(left.Intersect(right))
+    expect(sameBytes(both, vectorOf("intersect").data))
+    expect(sameBytes(Encode(left.Subtract(right)), vectorOf("subtract").data))
+    expect(left.Subtract(left).IsEmpty())
+}
+
+test "a container turns dense and back" {
+    var set = NewBitmap()
+    var value u32 = 0
+    while value < 5000 {
+        expect(set.Add(value * 2))
+        value += 1
+    }
+    expect(!set.Add(0) && set.Has(9998) && !set.Has(9999))
+    expect(set.Len() == 5000)
+    while value > 0 {
+        value -= 1
+        expect(set.Remove(value * 2))
+    }
+    expect(!set.Remove(0) && set.IsEmpty())
+}
+
+test "damaged bitmaps are refused" {
+    const few = vectorOf("few")
+    var size u64 = 0
+    const whole = few.data.Len() else {
+        panic("length")
+    }
+    while size < whole {
+        const part = few.data.Slice(0, size) else {
+            panic("slice")
+        }
+        match Decode(part) {
+            Ok(set): fail(size)
+            Err(reason): expect(reason != "")
+        }
+        size += 1
+    }
+    match Decode(fromHex("3a30000001000000010001001000000005000500")) {
+        Ok(set): fail(0)
+        Err(reason): expect(reason == "numbers are not in rising order")
+    }
+}

@@ -1,0 +1,248 @@
+package bitset
+
+import std.bytes
+import vec
+
+struct output {
+    out own bytes.Builder
+
+    fn little(&self, value u64, width u64) void {
+        var index u64 = 0
+        while index < width {
+            self.out.WriteByte((value >> (index * 8)) & 255) else {
+                panic("out of memory")
+            }
+            index += 1
+        }
+    }
+
+    fn body(&self, part container) void {
+        const width u64 = 8 if part.dense else 2
+        var index usize = 0
+        while index < part.data.Len() {
+            self.little(part.data.At(index), width)
+            index += 1
+        }
+    }
+}
+
+// Writes the set in the portable format that every Roaring library reads,
+// without run containers.
+fn Encode(set Bitmap) own bytes.Bytes {
+    const made = bytes.NewBuilder(1073741824) else {
+        panic("out of memory")
+    }
+    var writer = output { out = made }
+    const count = u64.From(set.keys.Len())
+    writer.little(12346, 4)
+    writer.little(count, 4)
+    var at usize = 0
+    while at < set.keys.Len() {
+        const part = set.take(at)
+        writer.little(set.keys.At(at), 2)
+        writer.little(u64.From(part.count) - 1, 2)
+        at += 1
+    }
+    var offset u64 = 8 + count * 8
+    at = 0
+    while at < set.keys.Len() {
+        const part = set.take(at)
+        writer.little(offset, 4)
+        offset += part.weight()
+        at += 1
+    }
+    set.parts.Each(fn(at usize, part container) void capture(&writer) {
+        writer.body(part)
+    })
+    const data = writer.out.Finish() else {
+        panic("out of memory")
+    }
+    data
+}
+
+struct input {
+    data own bytes.Bytes
+    at u64
+    size u64
+    short bool
+
+    fn little(&self, width u64) u64 {
+        if self.short || width > self.size - self.at {
+            self.short = true
+            return 0
+        }
+        var value u64 = 0
+        var index u64 = 0
+        while index < width {
+            const one = self.data.At(self.at + index) else {
+                self.short = true
+                return 0
+            }
+            value = value | (one << (index * 8))
+            index += 1
+        }
+        self.at += width
+        value
+    }
+
+    fn list(&self, count u64) Result<container, String> {
+        var out = vec.NewWords()
+        var index u64 = 0
+        var last u64 = 0
+        while index < count && !self.short {
+            const low = self.little(2)
+            if index > 0 && low <= last {
+                return .Err("numbers are not in rising order")
+            }
+            last = low
+            out.Push(low)
+            index += 1
+        }
+        const held = out.Len()
+        .Ok(container { data = out count = held dense = false })
+    }
+
+    fn bits(&self) container {
+        var out = vec.NewWords()
+        while out.Len() < 1024 && !self.short {
+            out.Push(self.little(8))
+        }
+        out.Resize(1024, 0)
+        containerOf($out)
+    }
+
+    fn runs(&self) Result<container, String> {
+        var out = vec.NewWords()
+        out.Resize(1024, 0)
+        var left = self.little(2)
+        var next u64 = 0
+        while left > 0 && !self.short {
+            const start = self.little(2)
+            const end = start + self.little(2)
+            if start < next || end > 65535 {
+                return .Err("runs are not in rising order")
+            }
+            fillRun(&out, start, end)
+            next = end + 1
+            left -= 1
+        }
+        .Ok(containerOf($out))
+    }
+}
+
+fn fillRun(&bits vec.Words, start u64, end u64) void {
+    var low = start
+    while low <= end {
+        const place = usize.From(low >> 6)
+        const word = bits.At(place) | (1 << (low & 63))
+        bits.Set(place, word)
+        low += 1
+    }
+}
+
+struct layout {
+    keys vec.Words
+    counts vec.Words
+    runs Set
+}
+
+// Reads which of the containers hold runs, one bit for each.
+fn readRuns(&from input, count u64) Set {
+    var runs = NewSet()
+    var index u64 = 0
+    while index < (count + 7) / 8 {
+        addBits(&runs, usize.From(index * 8), from.little(1))
+        index += 1
+    }
+    runs
+}
+
+fn readLayout(&from input) Result<layout, String> {
+    const cookie = from.little(4)
+    if (cookie & 65535) == 12347 {
+        const count = (cookie >> 16) + 1
+        const runs = readRuns(&from, count)
+        return readKeys(&from, count, $runs, count >= 4)
+    }
+    if cookie != 12346 return .Err("not a Roaring bitmap")
+    const count = from.little(4)
+    if count > 65536 return .Err("too many containers")
+    readKeys(&from, count, NewSet(), true)
+}
+
+fn readKeys(
+    &from input,
+    count u64,
+    $runs Set,
+    hasOffsets bool
+) Result<layout, String> {
+    var keys = vec.NewWords()
+    var counts = vec.NewWords()
+    var index u64 = 0
+    while index < count && !from.short {
+        keys.Push(from.little(2))
+        counts.Push(from.little(2) + 1)
+        index += 1
+    }
+    index = 0
+    while hasOffsets && index < count && !from.short {
+        discard from.little(4)
+        index += 1
+    }
+    if from.short return .Err("bitmap ends too early")
+    .Ok(layout { keys = keys counts = counts runs = runs })
+}
+
+fn addBits(&set Set, base usize, bits u64) void {
+    var bit u64 = 0
+    while bit < 8 {
+        if ((bits >> bit) & 1) == 1 {
+            set.Add(base + usize.From(bit))
+        }
+        bit += 1
+    }
+}
+
+// Reads a set in the portable format, run containers included.
+fn Decode(data bytes.Bytes) Result<Bitmap, String> {
+    const copied = data.Copy() else {
+        return .Err("out of memory")
+    }
+    const size = copied.Len() else {
+        return .Err("out of memory")
+    }
+    var from = input { data = copied at = 0 size = size short = false }
+    const plan = readLayout(&from) else reason {
+        return .Err(reason)
+    }
+    var out = NewBitmap()
+    var at usize = 0
+    while at < plan.keys.Len() {
+        const key = plan.keys.At(at)
+        if at > 0 && key <= plan.keys.At(at - 1) {
+            return .Err("containers are not in rising order")
+        }
+        const count = plan.counts.At(at)
+        const read = readPart(&from, count, plan.runs.Has(at))
+        const part = read else reason {
+            return .Err(reason)
+        }
+        if from.short return .Err("bitmap ends too early")
+        if u64.From(part.count) != count {
+            return .Err("container holds another count of numbers")
+        }
+        out.append(key, $part)
+        at += 1
+    }
+    .Ok(out)
+}
+
+fn readPart(
+    &from input,
+    count u64,
+    asRuns bool
+) Result<container, String> {
+    if asRuns return from.runs()
+    if count > 4096 return .Ok(from.bits())
+    from.list(count)
+}

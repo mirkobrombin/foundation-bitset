@@ -1,0 +1,36 @@
+package bitset
+
+// Counts the bits set in a word.
+fn countOnes(word u64) u64 {
+    var left = word - ((word >> 1) & 0x5555555555555555)
+    left = (left & 0x3333333333333333) + ((left >> 2) & 0x3333333333333333)
+    left = (left + (left >> 4)) & 0x0F0F0F0F0F0F0F0F
+    left = left + (left >> 8)
+    left = left + (left >> 16)
+    left = left + (left >> 32)
+    left & 127
+}
+
+// Returns the position of the lowest bit set, or 64 when none is.
+fn lowestOne(word u64) u64 {
+    if word == 0 return 64
+    countOnes((word ^ (word - 1)) >> 1)
+}
+
+@total
+fn larger(left usize, right usize) usize
+ensures result >= left && result >= right
+ensures result == left || result == right
+{
+    if left > right return left
+    right
+}
+
+@total
+fn smaller(left usize, right usize) usize
+ensures result <= left && result <= right
+ensures result == left || result == right
+{
+    if left < right return left
+    right
+}

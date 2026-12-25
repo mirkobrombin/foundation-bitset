@@ -1,0 +1,155 @@
+package bitset
+
+import vec
+
+// The numbers of a bitmap that share their upper sixteen bits.
+//
+// Up to 4096 lower halves are a rising list; more are one bit each in 1024
+// words.
+struct container {
+    data vec.Words
+    count usize
+    dense bool
+
+    fn has(self, low u64) bool {
+        if self.dense {
+            const word = self.data.At(usize.From(low >> 6))
+            return ((word >> (low & 63)) & 1) == 1
+        }
+        const at = search(self.data, low)
+        at < self.count && self.data.At(at) == low
+    }
+
+    fn add(&self, low u64) bool {
+        if self.has(low) return false
+        if !self.dense && self.count == 4096 {
+            self.data = self.bits()
+            self.dense = true
+        }
+        if self.dense {
+            const index = usize.From(low >> 6)
+            const word = self.data.At(index) | (1 << (low & 63))
+            self.data.Set(index, word)
+        } else {
+            const at = search(self.data, low)
+            self.data.Push(low)
+            var index = self.count
+            while index > at {
+                const before = self.data.At(index - 1)
+                self.data.Set(index, before)
+                index -= 1
+            }
+            self.data.Set(at, low)
+        }
+        self.count += 1
+        true
+    }
+
+    fn remove(&self, low u64) bool {
+        if !self.has(low) return false
+        self.count -= 1
+        if self.dense {
+            const index = usize.From(low >> 6)
+            const bit u64 = 1 << (low & 63)
+            const word = self.data.At(index) & ~bit
+            self.data.Set(index, word)
+            if self.count == 4096 {
+                self.data = listed(self.data)
+                self.dense = false
+            }
+            return true
+        }
+        var index = search(self.data, low)
+        while index < self.count {
+            const after = self.data.At(index + 1)
+            self.data.Set(index, after)
+            index += 1
+        }
+        discard self.data.Pop()
+        true
+    }
+
+    // Returns the lower halves as one bit each.
+    fn bits(self) vec.Words {
+        if self.dense return self.data.Copy()
+        var out = vec.NewWords()
+        out.Resize(1024, 0)
+        var index usize = 0
+        while index < self.count {
+            const low = self.data.At(index)
+            const place = usize.From(low >> 6)
+            const word = out.At(place) | (1 << (low & 63))
+            out.Set(place, word)
+            index += 1
+        }
+        out
+    }
+
+    // Returns the lower halves as a rising list.
+    fn list(self) vec.Words {
+        if self.dense return listed(self.data)
+        self.data.Copy()
+    }
+
+    // Counts the bytes the portable format takes for the numbers.
+    fn weight(self) u64 {
+        if self.dense return 8192
+        u64.From(self.count) * 2
+    }
+
+    fn copy(self) container {
+        container {
+            data = self.data.Copy()
+            count = self.count
+            dense = self.dense
+        }
+    }
+}
+
+fn newContainer() container {
+    container { data = vec.NewWords() count = 0 dense = false }
+}
+
+// Makes the container that holds the bits of 1024 words.
+fn containerOf($bits vec.Words) container {
+    var count u64 = 0
+    var index usize = 0
+    while index < 1024 {
+        count += countOnes(bits.At(index))
+        index += 1
+    }
+    const total = usize.From(count)
+    if total > 4096 {
+        return container { data = bits count = total dense = true }
+    }
+    container { data = listed(bits) count = total dense = false }
+}
+
+fn listed(bits vec.Words) vec.Words {
+    var out = vec.NewWords()
+    var index usize = 0
+    while index < bits.Len() {
+        var word = bits.At(index)
+        while word != 0 {
+            out.Push(u64.From(index) * 64 + lowestOne(word))
+            word = word & (word - 1)
+        }
+        index += 1
+    }
+    out
+}
+
+// Returns the first position of a rising list that holds at least a value.
+fn search(values vec.Words, value u64) usize {
+    var low usize = 0
+    var high = values.Len()
+    while low < high {
+        const middle = low + (high - low) / 2
+        if values.At(middle) < value {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
